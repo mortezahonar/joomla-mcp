@@ -17,7 +17,7 @@ Inspect `compose-ps.txt`, `compose.log`, `describe.json`, `self-test.json`,
 
 A companion installation can succeed while its command remains unavailable if
 an older package installed the console plugin disabled. Install or upgrade to
-0.8.0, then verify `joomla:mcp:describe` as `www-data`. Do not reuse a failed
+0.8.1, then verify `joomla:mcp:describe` as `www-data`. Do not reuse a failed
 JoomEngine volume: its extension and configured CLI phases are first-install
 only.
 
@@ -100,12 +100,13 @@ occurred. No automatic retry is added, and menu writes retain their uncertain
 outcome and same-key replay protection. Check native state and the installed
 extension's form/controller before preparing another write.
 
-The JCB `jcb.api.language_translation.*` actions and the Operations screen in
-[component issue #46](https://github.com/joomengine/mcp_component/issues/46)
-belong to the Joomla-native PHP component. This TypeScript predecessor does not
-implement JCB actions and rejects these IDs before planning or network access;
-install the current [MCP package](https://github.com/joomengine/mcp_package) for
-JCB integration. Optional JCB CLI inventory in fixture logs is discovery only.
+Search for `language_translations` with `domain: "jcb"` and
+`includeWrites: true` to get this server’s action identifiers. For an existing
+translation, use `jcb.api.language_translations.update`, select the existing
+record ID and submit only the form fields being changed. The server binds the
+original source during planning and checks it on read-back. JCB's native form,
+installed Web Services plugin and the authenticated user's permissions govern
+the operation. [JCB setup and known limits](JCB.md)
 
 ## Companion and CLI
 

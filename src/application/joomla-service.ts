@@ -1,3 +1,6 @@
+import { JcbDiscovery, jcbToolset } from '../jcb/discovery.js';
+import { getJcbApiAction } from '../jcb/catalog.js';
+import { readJcbApiAction } from '../jcb/api.js';
 import type { CliEnvelope, CompanionEnvelope } from '../infrastructure/cli/joomla-cli-client.js';
 import type { AuditSink } from '../audit/audit-sink.js';
 import { publicCatalog } from '../catalog/core.js';
@@ -55,12 +58,16 @@ const crudReadActionIds = new Set(joomlaCrudReadActions.map((action) => action.i
 const crudWriteActionIds = new Set(joomlaCrudWriteActions.map((action) => action.id));
 
 export class JoomlaService {
+  private readonly jcb: JcbDiscovery;
+
   public constructor(
     private readonly sites: SiteRegistry,
     private readonly api: JoomlaApiTransport = new JoomlaApiClient(),
     private readonly cli: JoomlaCliTransport = new JoomlaCliClient(),
     private readonly audit?: AuditSink,
-  ) {}
+  ) {
+    this.jcb = new JcbDiscovery(api);
+  }
 
   public siteSummary(): Record<string, unknown> {
     return this.sites.summary();
@@ -68,6 +75,7 @@ export class JoomlaService {
 
   public capabilities(siteId?: string): Record<string, unknown> {
     const site = this.site(siteId, 'discovery');
+    const jcbToolsets = [...site.toolsets].filter(toolset => toolset.startsWith('jcb.'));
 
     return {
       site: {
@@ -77,6 +85,11 @@ export class JoomlaService {
         toolsets: [...site.toolsets],
       },
       catalog: publicCatalog(),
+      ...(jcbToolsets.length ? { jcb: {
+        domain: 'jcb', sourceCatalog: 'joomla://catalog/jcb', toolsets: jcbToolsets,
+        apiConfigured: site.api !== undefined && site.toolsets.has('jcb.read'),
+        commandJobsConfigured: site.cli?.jcbJobDirectory !== undefined && site.toolsets.has('jcb.execute'),
+      } } : {}),
       notes: [
         'Joomla core does not expose OpenAPI or route discovery.',
         'API responses are JSON:API, but POST and PATCH bodies are flat Joomla form JSON.',
@@ -247,7 +260,7 @@ export class JoomlaService {
     readonly domain?: string | undefined;
     readonly includeSensitive?: boolean | undefined;
     readonly includeWrites?: boolean | undefined;
-  }): Promise<Record<string, unknown>> {
+  }, permitted: (toolset: Toolset) => boolean = () => true): Promise<Record<string, unknown>> {
     const site = this.site(input.site, 'discovery');
     const companionCapability = await this.effectiveCompanionActions(site);
     const apiActions = input.includeWrites === true ? findJoomlaActions({
@@ -287,26 +300,28 @@ export class JoomlaService {
       }
     }
 
+    const jcb = await this.jcb.search(site, input, companionCapability.description, permitted);
+    const core = actions.map((action) => ({
+      id: action.id,
+      title: action.title,
+      description: action.description,
+      domain: action.domain,
+      operation: 'operation' in action ? action.operation : (action.risk === 'read' ? 'read' : 'execute'),
+      toolset: action.toolset,
+      risk: action.risk,
+      inputSchema: action.inputSchema,
+      availableTransports: this.availableTransports(
+        site,
+        action.id,
+        'operation' in action ? action.risk === 'read' || action.risk === 'sensitive-read' : action.risk === 'read',
+        companionCapability.allowed,
+      ),
+      ...('versions' in action ? { versions: action.versions } : { native: action.native }),
+    }));
     return {
       site: site.id,
-      count: actions.length,
-      actions: actions.map((action) => ({
-        id: action.id,
-        title: action.title,
-        description: action.description,
-        domain: action.domain,
-        operation: 'operation' in action ? action.operation : (action.risk === 'read' ? 'read' : 'execute'),
-        toolset: action.toolset,
-        risk: action.risk,
-        inputSchema: action.inputSchema,
-        availableTransports: this.availableTransports(
-          site,
-          action.id,
-          'operation' in action ? action.risk === 'read' || action.risk === 'sensitive-read' : action.risk === 'read',
-          companionCapability.allowed,
-        ),
-        ...('versions' in action ? { versions: action.versions } : { native: action.native }),
-      })),
+      count: core.length + jcb.length,
+      actions: [...core, ...jcb],
       companionCapability: companionCapability.status,
     };
   }
@@ -316,6 +331,13 @@ export class JoomlaService {
     siteId?: string,
     authorizeRead?: (site: string, toolset: string) => void,
   ): Promise<Record<string, unknown>> {
+    const scope = jcbToolset(actionId);
+    if (scope) {
+      const site = this.site(siteId, scope);
+      if (scope === 'jcb.write') authorizeRead?.(site.id, 'jcb.read');
+      const companion = scope === 'jcb.execute' ? await this.effectiveCompanionActions(site) : undefined;
+      return this.jcb.describe(site, actionId, companion?.description);
+    }
     const apiAction = getJoomlaAction(actionId);
     const companionAction = getCompanionReadAction(actionId) ?? getCompanionWriteAction(actionId);
 
@@ -405,6 +427,23 @@ export class JoomlaService {
     readonly input?: Readonly<Record<string, unknown>> | undefined;
     readonly transport?: 'auto' | 'api' | 'cli' | undefined;
   }): Promise<JoomlaApiResponse | CompanionEnvelope | Record<string, unknown>> {
+    const jcb = getJcbApiAction(input.action);
+    if (jcb) {
+      if (jcb.toolset !== 'jcb.read' || input.transport === 'cli') {
+        throw new Error('JCB resource reads require a registered API read action.');
+      }
+      const site = this.site(input.site, 'jcb.read');
+      try {
+        const response = await readJcbApiAction(this.api, this.requireApi(site.id), jcb, input.input ?? {});
+        await this.audit?.write({ timestamp: new Date().toISOString(), event: 'action.read',
+          site: site.id, action: jcb.id, transport: 'api', outcome: 'success' });
+        return response;
+      } catch (error) {
+        await this.audit?.write({ timestamp: new Date().toISOString(), event: 'action.read_failed',
+          site: site.id, action: jcb.id, transport: 'api', outcome: 'failure' });
+        throw error;
+      }
+    }
     const action = getJoomlaReadAction(input.action);
     const companionAction = getCompanionReadAction(input.action);
 
@@ -538,7 +577,7 @@ export class JoomlaService {
 
   private async effectiveCompanionActions(
     site: ReturnType<SiteRegistry['get']>,
-  ): Promise<{ readonly allowed: ReadonlySet<string>; readonly status: 'not-configured' | 'available' | 'unavailable' }> {
+  ): Promise<{ readonly allowed: ReadonlySet<string>; readonly description?: unknown; readonly status: 'not-configured' | 'available' | 'unavailable' }> {
     if (site.cli === undefined) {
       return { allowed: new Set(), status: 'not-configured' };
     }
@@ -552,7 +591,7 @@ export class JoomlaService {
           .filter((action) => typeof action['name'] === 'string' && asRecord(action['effective'])['allowed'] === true)
           .map((action) => action['name'] as string),
       );
-      return { allowed, status: 'available' };
+      return { allowed, status: 'available', description: data };
     } catch {
       return { allowed: new Set(), status: 'unavailable' };
     }
